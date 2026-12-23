@@ -1,6 +1,6 @@
 import json, re, html, time, sys
 from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
-from urllib.parse import urlparse, urlencode, parse_qs, unquote
+from urllib.parse import urljoin, urlparse, urlencode, parse_qs, unquote
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
@@ -45,17 +45,44 @@ def extract(title,u,s,stamp):
     head=plain(s)[:1800]
     dt=re.search(r'(20\d\d)[年/-](\d{1,2})[月/-](\d{1,2})日?\s*(\d{1,2}):(\d\d)',head)
     if dt:stamp=datetime(*map(int,dt.groups()),tzinfo=TZ)
-    if not stamp:return
+    if not stamp:
+        day=re.search(r'(20\d\d)[年/-](\d{1,2})[月/-](\d{1,2})',head) or re.search(r'/(20\d\d)/?(\d\d)(\d\d)/',u)
+        if not day:return
+        stamp=datetime(*map(int,day.groups()),tzinfo=TZ)
+        published=stamp.strftime('%Y-%m-%d')
+    else:published=stamp.astimezone(TZ).strftime(fmt)
     a=re.search('来源[：: ]+\\s*(人民日报|新华社|央视新闻|经济日报|光明日报|重庆日报|中新社|重庆广电|上游新闻|中国新闻网)',head)
     line=next((v for p in relevant for v in re.split('(?<=。)',p) if '潼南' in v and len(v)>=20),relevant[0])
     topic=next((k for k,v in categories.items() if re.search(v,title+line)),'综合新闻')
-    return dict(title=title,time=stamp.astimezone(TZ).strftime(fmt),topic=topic,url=u,platform=platform,source=a[1] if a else platform,summary='原文摘录｜'+line[:60]+('…' if len(line)>60 else ''))
+    return dict(title=title,time=published,topic=topic,url=u,platform=platform,source=a[1] if a else platform,summary='原文摘录｜'+line[:60]+('…' if len(line)>60 else ''))
+channels=['https://cq.people.com.cn/','https://cq.people.com.cn/365411/index.html','https://cq.news.cn/','https://www.cqnews.net/','https://www.cqrb.cn/','https://www.cqcb.com/','https://cq.cnr.cn/','https://www.cq.chinanews.com.cn/','https://www.chinanews.com.cn/scroll-news/news1.html','https://www.cbg.cn/']
+def direct(u):
+    try:
+        s=fetch(u,True)
+        links=re.findall(r'''<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>''',s,re.I|re.S)
+        news={}
+        for link,txt in links:
+            url=urljoin(u,html.unescape(link)).split('#')[0]
+            if media(url) and re.search(r'(?:\d{5,}|/20\d\d/|content_|/article/)',url) and not re.search(r'\.(?:jpg|mp4|png|pdf)$',url,re.I):
+                title=plain(txt)
+                if len(title)>=6:news[url]=title
+        hits={url:(t,None) for url,t in news.items() if re.search('潼南|遂潼|潼柠|铜潼|崇龛',t)}
+        print('Channel',u,len(news),len(hits))
+        return len(news)>=5,hits
+    except Exception as e:
+        print('Channel',u,type(e).__name__,getattr(e,'code',''))
+        return False,{}
 def candidates(start):
     ok=0
     rows={}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        for success,hits in pool.map(direct,channels):
+            ok+=int(success)
+            rows.update(hits)
     for q in ['重庆潼南','潼南区','潼南 重庆日报 华龙网','潼南 新华社 人民网']:
         try:
-            root=ET.fromstring(fetch('https://www.bing.com/news/search?'+urlencode(dict(q=q,format='rss',setlang='zh-cn',mkt='zh-CN'))))
+            xml=fetch('https://www.bing.com/news/search?'+urlencode(dict(q=q,format='rss',setlang='zh-cn',mkt='zh-CN')))
+            root=ET.fromstring(re.sub(r'&(?![a-zA-Z]+;|#\d+;|#x[\da-fA-F]+;)','&amp;',xml))
             if root.find('channel') is None:continue
             ok+=1
             for it in root.findall('.//item'):
@@ -72,7 +99,7 @@ def candidates(start):
         for a in results:
             if media(a['url']):rows.setdefault(a['url'],(a['title'],None))
         ok+=1
-    except Exception as e:print('GDELT',type(e).__name__)
+    except Exception as e:print('GDELT',type(e).__name__,getattr(e,'code',''))
     if not ok:raise RuntimeError('All news sources unavailable')
     return rows
 def run():
@@ -94,7 +121,7 @@ def run():
     todo=[u for u in rows if u.split('#')[0] not in urls]
     with ThreadPoolExecutor(max_workers=4) as pool:
         for a in pool.map(read,todo):
-            if not a or not start.strftime(fmt)<=a['time']<=now.strftime(fmt):continue
+            if not a or not start.strftime('%Y-%m-%d')<=a['time']<=now.strftime(fmt):continue
             key=clean(a['title'])
             if not key or key in titles or any(a['summary']==b['summary'] for b in entries):continue
             entries.append(a)
